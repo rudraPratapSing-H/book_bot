@@ -16,8 +16,10 @@ from langchain_ollama import OllamaEmbeddings
 from langchain_community.vectorstores import FAISS
 import uuid
 
-FAISS_CHILD_INDEX_PATH = "faiss_index_agentic_child"
-PARENT_CHUNKS_PATH = "parent_chunks.json"
+# Define base directory for all paths
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+FAISS_CHILD_INDEX_PATH = os.path.join(BASE_DIR, "faiss_index_agentic_child")
+PARENT_CHUNKS_PATH = os.path.join(BASE_DIR, "parent_chunks.json")
 
 def generate_unique_address():
     return "addr-" + str(uuid.uuid4())
@@ -27,6 +29,9 @@ embeddings = OllamaEmbeddings(model="mxbai-embed-large")
 semantic_splitter = SemanticChunker(embeddings, breakpoint_threshold_type="percentile", breakpoint_threshold_amount=95)
 # Initialize LLM
 llm = OllamaLLM(model="llama3.1:8b")
+
+# Base folder for all FAISS indexes
+FAISS_BASE_FOLDER = "faiss_indexes"
 
 
 def custom_split_on_bold_and_words(text):
@@ -48,56 +53,6 @@ def custom_split_on_bold_and_words(text):
         splits.append(text[last_idx:])
     return [s.strip() for s in splits if s.strip()]
 
-def give_metadata(text):
-    """
-    Analyzes text using LLM to extract therapeutic metadata.
-    """
-    prompt = f"""You are an expert taxonomist for self-help literature. Your goal is to categorize content so it can be retrieved for specific therapeutic or coaching interventions.
-
-Analyze the provided text and extract metadata into a JSON format. Strictly follow these scoring rules:
-
-Actionability: 1 is pure theory/story; 10 is a numbered list of imperative steps.
-
-Rhetorical Mode: "Anecdote" if it describes a past event/story. "Exercise" if it asks the user to do something. "Principle" if it explains a concept.
-
-User Prompt: TEXT TO ANALYZE: "" {text} ""
-
-Return the metadata in the following JSON format: {{ "origional_text": {text},"rhetorical_mode": "Anecdote" | "Principle" | "Exercise", "actionability_score": Integer (1-10), "emotional_tone": "Empathetic" | "Authoritative" | "Scientific" | "Urgent", "target_problem": [List of 1-3 specific user pain points, e.g. "Procrastination"], "intended_outcome": [List of 1-3 specific goals, e.g. "Focus"], "time_commitment": "String" (e.g. "5 mins", "Daily", "N/A"), "keywords": [List of keywords] }}
-Rules for actionability scoring:
-        - 1-3 (Passive): Pure theory, history, stories, or definitions (e.g., "Dopamine is a chemical...").
-        - 4-6 (Conceptual): Explains a mechanism or strategy but gives no direct command (e.g., "Habits follow a 4-step loop...").
-        - 7-8 (Strategic): Suggests a specific method or rule (e.g., "Use the Two-Minute Rule...").
-        - 9-10 (Imperative): Explicit, step-by-step instructions using command verbs (e.g., "Step 1: Write this down...").
-Only return the JSON object, no other text. Do not include unescaped newlines in strings.
-"""
-    
-    try:
-        print("Generating metadata...")
-        response = llm.invoke(prompt)
-        print(f"\n--- RAW LLM RESPONSE ---\n{response}\n------------------------\n")
-        
-        # Clean up response to ensure it's valid JSON
-        cleaned_response = response.strip()
-        if cleaned_response.startswith("```json"):
-            cleaned_response = cleaned_response[7:]
-        elif cleaned_response.startswith("```"): # Handle generic code block
-            cleaned_response = cleaned_response[3:]
-            
-        if cleaned_response.endswith("```"):
-            cleaned_response = cleaned_response[:-3]
-            
-        cleaned_response = cleaned_response.strip()
-        
-        # Use strict=False to allow control characters inside strings (common with LLMs)
-        return json.loads(cleaned_response, strict=False)
-        
-    except json.JSONDecodeError as e:
-        print(f"❌ JSON Decode Error: {e}")
-        print(f"Failed content: '{cleaned_response}'")
-        return None
-    except Exception as e:
-        print(f"Error generating metadata: {e}")
-        return None
 
 def convert_pdfs_to_arkdown():
     
@@ -145,7 +100,14 @@ def convert_pdfs_to_arkdown():
 
     print("\nConversion complete!")
 
-def split_markdown_files_save_to_vs(append=False):
+def split_markdown_files_save_to_vs(append=False, separate_indexes=True):
+    """
+    Process markdown files and create FAISS indexes.
+    
+    Args:
+        append: If True, append to existing indexes (only works when separate_indexes=False)
+        separate_indexes: If True, create separate FAISS index for each PDF
+    """
     script_dir = Path(__file__).parent
     books_md_dir = script_dir / "books_md"
     
@@ -172,13 +134,22 @@ def split_markdown_files_save_to_vs(append=False):
     ]
     markdown_splitter = MarkdownHeaderTextSplitter(headers_to_split_on=custom_headers,strip_headers=True)
     
-    final_documents_child = []
-    chunk_store = {}
+    # Use dict to organize docs by PDF if creating separate indexes
+    if separate_indexes:
+        documents_by_pdf = {}
+        final_documents_child = []
+        chunk_store = {}
+    else:
+        final_documents_child = []
+        chunk_store = {}
     
     for md_file in md_files:
         print(f"Splitting {md_file.name}...")
         # Extract PDF name from markdown filename (remove .md extension)
         pdf_name = md_file.stem + ".pdf"
+        
+        if separate_indexes and pdf_name not in documents_by_pdf:
+            documents_by_pdf[pdf_name] = []
         
         with open(md_file, "r", encoding="utf-8") as f:
             file_content = f.read()
@@ -208,34 +179,71 @@ def split_markdown_files_save_to_vs(append=False):
                         f.write(sm_chunk + "\n\n")
                         # Create a Document object for the child chunk
                         doc = Document(page_content=sm_chunk, metadata={"source_file": md_file.name, "pdf_name": pdf_name, "parent_id": unique_id})
-                        final_documents_child.append(doc)
+                        
+                        if separate_indexes:
+                            documents_by_pdf[pdf_name].append(doc)
+                        else:
+                            final_documents_child.append(doc)
 
-        print(f"Completed splitting {md_file.name}. Generated {len(final_documents_child)} child chunks so far.")
+        if separate_indexes:
+            print(f"Completed splitting {md_file.name}. Generated {len(documents_by_pdf[pdf_name])} child chunks.")
+        else:
+            print(f"Completed splitting {md_file.name}. Generated {len(final_documents_child)} child chunks so far.")
     if PARENT_CHUNKS_PATH:
-        os.makedirs(os.path.dirname(PARENT_CHUNKS_PATH), exist_ok=True)
+        parent_dir = os.path.dirname(PARENT_CHUNKS_PATH)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
 
     with open(PARENT_CHUNKS_PATH, "w", encoding="utf-8") as f:
           json.dump(chunk_store, f, indent=4)
     print(f"Saved {len(chunk_store)} parent chunks to {PARENT_CHUNKS_PATH}")
 
     # Create/Update FAISS index after processing all files
-    if final_documents_child:
+    if separate_indexes and documents_by_pdf:
+        # Create separate FAISS index for each PDF
+        print("\nCreating separate FAISS indexes for each PDF...")
+        base_faiss_path = FAISS_CHILD_INDEX_PATH
+        os.makedirs(base_faiss_path, exist_ok=True)
+        
+        for pdf_name, docs in documents_by_pdf.items():
+            if not docs:
+                continue
+            
+            pdf_folder = os.path.join(base_faiss_path, pdf_name.replace(".pdf", ""))
+            
+            try:
+                if append and os.path.exists(pdf_folder):
+                    print(f"  Loading existing FAISS index for {pdf_name}...")
+                    vectorstore = FAISS.load_local(pdf_folder, embeddings, allow_dangerous_deserialization=True)
+                    vectorstore.add_documents(docs)
+                else:
+                    print(f"  Creating new FAISS index for {pdf_name}...")
+                    vectorstore = FAISS.from_documents(docs, embeddings)
+                
+                vectorstore.save_local(pdf_folder)
+                print(f"  ✅ Saved {len(docs)} documents to {pdf_folder}")
+            except Exception as e:
+                print(f"  ❌ Error creating FAISS index for {pdf_name}: {e}")
+    
+    elif final_documents_child:
+        # Create single combined FAISS index
         if append and os.path.exists(FAISS_CHILD_INDEX_PATH):
+            Path(f"{FAISS_CHILD_INDEX_PATH}/child_folder").mkdir(parents=True, exist_ok=True)
             print("\nLoading existing FAISS index to append new vectors...")
-            vectorstore = FAISS.load_local(FAISS_CHILD_INDEX_PATH, embeddings, allow_dangerous_deserialization=True)
+            vectorstore = FAISS.load_local(f"{FAISS_CHILD_INDEX_PATH}/child_folder", embeddings, allow_dangerous_deserialization=True)
             vectorstore.add_documents(final_documents_child)
         else:
             print("\nCreating new FAISS index from documents...")
             vectorstore = FAISS.from_documents(final_documents_child, embeddings)
 
         # Save the created index to disk
-        vectorstore.save_local(FAISS_CHILD_INDEX_PATH)
-        print(f"\n✅ FAISS index created and saved successfully at: {FAISS_CHILD_INDEX_PATH}")
+        vectorstore.save_local(f"{FAISS_CHILD_INDEX_PATH}/child_folder")
+        print(f"\n✅ FAISS index created and saved successfully at: {FAISS_CHILD_INDEX_PATH}/child_folder")
         
   
         
 
 if __name__ == "__main__":
    
-
+    convert_pdfs_to_arkdown()
     split_markdown_files_save_to_vs()
